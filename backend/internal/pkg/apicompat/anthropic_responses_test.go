@@ -1136,6 +1136,37 @@ func TestResponsesToAnthropic_Failed(t *testing.T) {
 // thinking → reasoning conversion tests
 // ---------------------------------------------------------------------------
 
+func TestAnthropicToResponses_ThinkingBlockReplayIncludesSummary(t *testing.T) {
+	req := &AnthropicRequest{
+		Model:     "deepseek-v4.1-flash",
+		MaxTokens: 100,
+		Messages: []AnthropicMessage{
+			{Role: "user", Content: json.RawMessage(`"你好"`)},
+			{Role: "assistant", Content: json.RawMessage(`[{"type":"thinking","thinking":"greeting","signature":"sig123456789"},{"type":"text","text":"你好！"}]`)},
+			{Role: "user", Content: json.RawMessage(`"继续"`)},
+		},
+	}
+
+	resp, err := AnthropicToResponses(req)
+	require.NoError(t, err)
+
+	var items []ResponsesInputItem
+	require.NoError(t, json.Unmarshal(resp.Input, &items))
+
+	var reasoning *ResponsesInputItem
+	for i := range items {
+		if items[i].Type == "reasoning" {
+			reasoning = &items[i]
+			break
+		}
+	}
+	require.NotNil(t, reasoning)
+	assert.Equal(t, "sig123456789", reasoning.EncryptedContent)
+	require.Len(t, reasoning.Summary, 1)
+	assert.Equal(t, "summary_text", reasoning.Summary[0].Type)
+	assert.Equal(t, "greeting", reasoning.Summary[0].Text)
+}
+
 func TestAnthropicToResponses_ThinkingEnabled(t *testing.T) {
 	req := &AnthropicRequest{
 		Model:     "gpt-5.2",
