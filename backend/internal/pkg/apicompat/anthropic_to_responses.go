@@ -28,6 +28,7 @@ func AnthropicToResponsesWithMinOutputTokens(req *AnthropicRequest, minOutputTok
 type AnthropicToResponsesOptions struct {
 	MinOutputTokens                int
 	DeferReasoningEffortValidation bool
+	OmitThinkingSummary            bool
 }
 
 func AnthropicToResponsesWithOptions(req *AnthropicRequest, options AnthropicToResponsesOptions) (*ResponsesRequest, error) {
@@ -39,6 +40,14 @@ func AnthropicToResponsesWithOptions(req *AnthropicRequest, options AnthropicToR
 	input, err := convertAnthropicToResponsesInput(req.System, req.Messages)
 	if err != nil {
 		return nil, err
+	}
+	// Grok 签名回放由平台补齐空 summary，其他供应商保留明文回放
+	if options.OmitThinkingSummary {
+		for i := range input {
+			if input[i].Type == "reasoning" && input[i].EncryptedContent != "" {
+				input[i].Summary = nil
+			}
+		}
 	}
 
 	inputJSON, err := json.Marshal(input)
