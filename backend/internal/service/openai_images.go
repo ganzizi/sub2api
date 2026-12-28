@@ -782,7 +782,11 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 	if err := validateCompatibleImagesModel(requestModel); err != nil {
 		return nil, err
 	}
-	upstreamModel := account.GetMappedModel(requestModel)
+	upstreamModel := requestModel
+	// 原生生图与文本透传保持相同模型语义，账号映射只用于非透传请求
+	if !account.IsOpenAIPassthroughEnabled() {
+		upstreamModel = account.GetMappedModel(requestModel)
+	}
 	if err := validateCompatibleImagesModel(upstreamModel); err != nil {
 		return nil, err
 	}
