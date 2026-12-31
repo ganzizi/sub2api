@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"maps"
+	"net/http"
 	"strings"
 	"time"
 
@@ -72,6 +73,8 @@ const (
 	// modelRateLimitDiagnosticTempUnschedReason 是模型级临时停调规则写入的结构化
 	// reason；规则匹配到的上游文案不进入诊断。
 	modelRateLimitDiagnosticTempUnschedReason = "temp_unschedulable"
+	// 原始429规则冷却保留限流分类，不混入非限流停调原因
+	modelRateLimitDiagnosticTempRateLimitReason = "temp_unschedulable_rate_limited"
 	// modelRateLimitDiagnosticThresholdReason 是账号调度阈值自动暂停写入的 JSON reason。
 	modelRateLimitDiagnosticThresholdReason = "account_scheduling_threshold"
 )
@@ -147,6 +150,9 @@ func normalizeModelRateLimitDiagnosticReason(raw string) string {
 	if strings.HasPrefix(raw, "{") {
 		if IsAccountSchedulingThresholdReason(raw) {
 			return modelRateLimitDiagnosticThresholdReason
+		}
+		if wasTempUnschedByStatusCode(raw, http.StatusTooManyRequests) {
+			return modelRateLimitDiagnosticTempRateLimitReason
 		}
 		return modelRateLimitDiagnosticTempUnschedReason
 	}
