@@ -208,8 +208,12 @@ func (s *BatchImagePublicService) Submit(ctx context.Context, owner BatchImageOw
 	}
 	// 与 ListModels 使用同一鉴权谓词（AllowBatchImageGeneration + Platform==Gemini），
 	// 避免两个入口校验口径不一致留下防御纵深缺口。
-	if err := s.ensureGroupAllowsBatchImage(ctx, owner.GroupID); err != nil {
+	group, err := s.loadBatchImageGroup(ctx, owner.GroupID)
+	if err != nil {
 		return nil, err
+	}
+	if group != nil && group.ModelAllowlistEnabled() && !group.ModelAllowlist.Allows(normalized.Model) {
+		return nil, infraerrors.New(404, "MODEL_NOT_ALLOWED", fmt.Sprintf("Model %q is not available for this group", normalized.Model))
 	}
 	requestHash := HashBatchImageSubmitRequest(normalized)
 	idempotencyKey = strings.TrimSpace(idempotencyKey)
@@ -217,7 +221,13 @@ func (s *BatchImagePublicService) Submit(ctx context.Context, owner BatchImageOw
 		existing, err := s.Repo.GetBatchImageJobByIdempotencyKey(ctx, owner.UserID, owner.APIKeyID, idempotencyKey)
 		if err == nil {
 			if batchImageDerefString(existing.RequestHash) != requestHash {
-				return nil, ErrBatchImageIdempotencyConflict
+				// 旧指纹保留资源名，仅兼容模型等价且其他字段未变的重试
+				legacyModel, legacyErr := normalizeAndValidateBatchImageSubmitModel(existing.Model)
+				legacyRequest := normalized
+				legacyRequest.Model = strings.TrimSpace(existing.Model)
+				if legacyErr != nil || legacyModel != normalized.Model || HashBatchImageSubmitRequest(legacyRequest) != batchImageDerefString(existing.RequestHash) {
+					return nil, ErrBatchImageIdempotencyConflict
+				}
 			}
 			if existing.Status == BatchImageJobStatusSubmitted && s.Queue != nil {
 				if enqueueErr := s.Queue.Enqueue(ctx, existing.BatchID); enqueueErr != nil && !errors.Is(enqueueErr, ErrBatchImageAlreadyQueued) {
@@ -239,7 +249,7 @@ func (s *BatchImagePublicService) Submit(ctx context.Context, owner BatchImageOw
 	if err := checkAccountModerationHook(ctx, account.ID); err != nil {
 		return nil, err
 	}
-	pricingSnapshot, err := s.resolvePricingSnapshot(ctx, owner, normalized, provider.Name(), account)
+	pricingSnapshot, err := s.resolvePricingSnapshot(ctx, owner, group, normalized, provider.Name(), account)
 	if err != nil {
 		return nil, err
 	}
@@ -625,9 +635,11 @@ func (s *BatchImagePublicService) ListModels(ctx context.Context, owner BatchIma
 	if s.Pricing == nil {
 		return nil, ErrBatchImageSettlementPricingMissing
 	}
-	if err := s.ensureGroupAllowsBatchImage(ctx, owner.GroupID); err != nil {
+	group, err := s.loadBatchImageGroup(ctx, owner.GroupID)
+	if err != nil {
 		return nil, err
 	}
+	imageSize := s.defaultImageSize()
 
 	modelsByProvider := make(map[string]map[string]struct{})
 	for _, providerName := range batchImageProviderSelectionOrder("") {
@@ -644,11 +656,24 @@ func (s *BatchImagePublicService) ListModels(ctx context.Context, owner BatchIma
 			if !account.IsSchedulable() || !provider.SupportsAccount(&account) {
 				continue
 			}
-			for _, model := range batchImageModelsFromAccountMapping(&account) {
-				if _, err := s.Pricing.BatchImageUnitPrice(ctx, &BatchImageJob{Provider: providerName, Model: model}); err != nil {
+			for _, rawModel := range batchImageModelsFromAccountMapping(&account) {
+				model, err := normalizeAndValidateBatchImageSubmitModel(rawModel)
+				if err != nil {
 					continue
 				}
-				if !account.IsModelSupported(model) {
+				if group != nil && group.ModelAllowlistEnabled() && !group.ModelAllowlist.Allows(model) {
+					continue
+				}
+				if !batchImageAccountSupportsModel(&account, providerName, model) {
+					continue
+				}
+				if _, err := s.Pricing.BatchImageUnitPrice(ctx, &BatchImageJob{
+					Provider:  providerName,
+					Model:     model,
+					GroupID:   owner.GroupID,
+					Group:     group,
+					ImageSize: imageSize,
+				}); err != nil {
 					continue
 				}
 				if modelsByProvider[providerName] == nil {
@@ -774,16 +799,17 @@ func (s *BatchImagePublicService) Cancel(ctx context.Context, owner BatchImageOw
 }
 
 func (s *BatchImagePublicService) validateSubmitRequest(req BatchImageSubmitRequest) (BatchImageSubmitRequest, error) {
-	req.Model = strings.TrimSpace(req.Model)
+	canonicalModel, err := normalizeAndValidateBatchImageSubmitModel(req.Model)
+	if err != nil {
+		return req, err
+	}
+	req.Model = canonicalModel
 	req.TaskName = strings.TrimSpace(req.TaskName)
 	req.ParentBatchID = strings.TrimSpace(req.ParentBatchID)
 	req.Provider = strings.TrimSpace(req.Provider)
 	req.ResponseMimeType = strings.TrimSpace(req.ResponseMimeType)
 	req.AspectRatio = strings.TrimSpace(req.AspectRatio)
 	req.ImageSize = strings.TrimSpace(req.ImageSize)
-	if req.Model == "" {
-		return req, ErrBatchImageInvalidModel
-	}
 	if req.TaskName == "" {
 		req.TaskName = defaultBatchImageTaskName(time.Now())
 	}
@@ -957,7 +983,7 @@ func (s *BatchImagePublicService) selectProviderAndAccount(ctx context.Context, 
 		})
 		for i := range accounts {
 			account := accounts[i]
-			if !account.IsSchedulable() || !account.IsModelSupported(model) {
+			if !account.IsSchedulable() || !batchImageAccountSupportsModel(&account, providerName, model) {
 				continue
 			}
 			if provider.SupportsAccount(&account) {
@@ -969,6 +995,15 @@ func (s *BatchImagePublicService) selectProviderAndAccount(ctx context.Context, 
 		return nil, nil, ErrBatchImageNoAccountAvailable
 	}
 	return nil, nil, ErrBatchImageNoAccountAvailable
+}
+
+func batchImageAccountSupportsModel(account *Account, provider, model string) bool {
+	if account.IsModelSupported(model) {
+		return true
+	}
+	// Vertex 出站仍使用标准资源名，不扩大 API-key 账号的模型映射
+	return provider == BatchImageProviderVertex && account.Type == AccountTypeServiceAccount &&
+		account.IsModelSupported(NormalizeVertexBatchModelPath(model))
 }
 
 func (s *BatchImagePublicService) listCandidateAccounts(ctx context.Context, groupID *int64, platform string) ([]Account, error) {
@@ -984,40 +1019,45 @@ func (s *BatchImagePublicService) listCandidateAccounts(ctx context.Context, gro
 	return s.AccountRepo.ListSchedulableByPlatform(ctx, platform)
 }
 
-func (s *BatchImagePublicService) ensureGroupAllowsBatchImage(ctx context.Context, groupID *int64) error {
+func (s *BatchImagePublicService) loadBatchImageGroup(ctx context.Context, groupID *int64) (*Group, error) {
 	if groupID == nil || *groupID <= 0 {
-		return nil
+		return nil, nil
 	}
 	if s.GroupRepo == nil {
-		return ErrBatchImageSettlementPricingMissing
+		return nil, ErrBatchImageSettlementPricingMissing
 	}
 	group, err := s.GroupRepo.GetByIDLite(ctx, *groupID)
 	if err != nil || group == nil {
-		return ErrBatchImageSettlementPricingMissing
+		return nil, ErrBatchImageSettlementPricingMissing
 	}
 	if !group.AllowBatchImageGeneration {
-		return ErrBatchImageGroupDisabled
+		return nil, ErrBatchImageGroupDisabled
 	}
 	if group.Platform != PlatformGemini {
-		return ErrBatchImageGroupDisabled
+		return nil, ErrBatchImageGroupDisabled
 	}
-	return nil
+	return group, nil
 }
 
-func (s *BatchImagePublicService) resolvePricingSnapshot(ctx context.Context, owner BatchImageOwner, req BatchImageSubmitRequest, provider string, account *Account) (*BatchImagePricingSnapshot, error) {
+func (s *BatchImagePublicService) resolvePricingSnapshot(ctx context.Context, owner BatchImageOwner, group *Group, req BatchImageSubmitRequest, provider string, account *Account) (*BatchImagePricingSnapshot, error) {
+	parsedModel, validModel := parseBatchImageModelLookup(req.Model)
+	if !validModel {
+		return nil, ErrBatchImageSettlementPricingMissing
+	}
+	imageSize := normalizeBatchImagePricingSize(req.ImageSize)
 	unit := -1.0
 	groupMultiplier := 1.0
 	discountMultiplier := defaultBatchImageDiscountMultiplier
 	holdMultiplier := defaultBatchImageHoldMultiplier
 	if owner.GroupID != nil && *owner.GroupID > 0 {
-		if s.GroupRepo == nil {
-			return nil, ErrBatchImageSettlementPricingMissing
+		if group == nil {
+			var err error
+			group, err = s.loadBatchImageGroup(ctx, owner.GroupID)
+			if err != nil {
+				return nil, err
+			}
 		}
-		group, err := s.GroupRepo.GetByIDLite(ctx, *owner.GroupID)
-		if err != nil || group == nil {
-			return nil, ErrBatchImageSettlementPricingMissing
-		}
-		if !group.AllowBatchImageGeneration {
+		if !group.AllowBatchImageGeneration || group.Platform != PlatformGemini {
 			return nil, ErrBatchImageGroupDisabled
 		}
 		groupDefaultMultiplier := group.RateMultiplier
@@ -1048,15 +1088,28 @@ func (s *BatchImagePublicService) resolvePricingSnapshot(ctx context.Context, ow
 		if group.BatchImageHoldMultiplier >= 0 {
 			holdMultiplier = group.BatchImageHoldMultiplier
 		}
-		if configuredUnit := group.GetImagePrice(req.ImageSize); configuredUnit != nil && *configuredUnit >= 0 {
-			unit = *configuredUnit
+		// 生产环境注入 *BatchImageModelPricingResolver 时统一委托给 BatchImageUnitPrice，
+		// 保证 Submit、ListModels 与 Settle 共享唯一准入与定价优先级实现；
+		// 仅当单测注入自定义 mock BatchImagePricingResolver 时走内联分组覆盖回退。
+		if _, usesUnifiedModelResolver := s.Pricing.(*BatchImageModelPricingResolver); !usesUnifiedModelResolver {
+			if groupModelUnit, ok := resolveBatchImageGroupModelUnitPrice(group, parsedModel, imageSize); ok {
+				unit = groupModelUnit
+			} else if configuredUnit := group.GetImagePrice(imageSize); configuredUnit != nil && *configuredUnit >= 0 {
+				unit = *configuredUnit
+			}
 		}
 	}
 	if unit < 0 {
 		if s.Pricing == nil {
 			return nil, ErrBatchImageSettlementPricingMissing
 		}
-		resolvedUnit, err := s.Pricing.BatchImageUnitPrice(ctx, &BatchImageJob{Provider: provider, Model: req.Model})
+		resolvedUnit, err := s.Pricing.BatchImageUnitPrice(ctx, &BatchImageJob{
+			Provider:  provider,
+			Model:     req.Model,
+			GroupID:   owner.GroupID,
+			Group:     group,
+			ImageSize: imageSize,
+		})
 		if err != nil || resolvedUnit < 0 {
 			return nil, ErrBatchImageSettlementPricingMissing
 		}
